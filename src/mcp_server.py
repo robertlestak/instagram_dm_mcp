@@ -13,15 +13,20 @@ from instagrapi.exceptions import (
     TwoFactorRequired,
 )
 import argparse
+import base64
+import binascii
 import ipaddress
 import sys
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterator
 import json
 import os
 import re
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import unquote
 from dotenv import load_dotenv
+import requests
 import logging
 from pathlib import Path
 
@@ -699,67 +704,173 @@ def reply_to_message(thread_id: str, message_id: str, message: str) -> Dict[str,
         return {"success": False, "message": str(e)}
 
 
-@mcp.tool()
-@rate_limited("dm_send")
-def send_photo_message(username: str, photo_path: str) -> Dict[str, Any]:
-    """Send a photo via Instagram direct message to a user by username.
+# Media attachments reach the server one of three ways. A path only works when
+# the caller shares the server's filesystem, which a remote client never does -
+# a file it just made is on its own disk, not this container's. A url covers
+# anything already hosted; base64 covers a file that only exists client-side.
+MAX_MEDIA_BYTES = {"photo": 25 * 1024 * 1024, "video": 100 * 1024 * 1024}
+MEDIA_EXTENSIONS = {"photo": {".jpg", ".jpeg", ".png", ".webp"}, "video": {".mp4"}}
 
-    Args:
-        username: Instagram username of the recipient.
-        photo_path: Path to the photo file to send.
-        message: Optional message text to accompany the photo.
-    Returns:
-        A dictionary with success status and a status message.
+
+def _sniff_extension(data: bytes) -> Optional[str]:
+    """Name a file's format from its leading bytes, for sources with no filename."""
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[4:8] == b"ftyp":
+        return ".mp4"
+    return None
+
+
+def _fetch_media_url(url: str, limit: int) -> bytes:
+    """Download a url into memory, refusing anything over limit bytes."""
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        raise ValueError("Media url must be http or https.")
+    with requests.get(url, stream=True, timeout=30) as response:
+        response.raise_for_status()
+        chunks, size = [], 0
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            size += len(chunk)
+            if size > limit:
+                raise ValueError(f"Media at url is larger than {limit // (1024 * 1024)} MB.")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@contextmanager
+def _media_file(kind: str, path: str, url: str, data_base64: str) -> Iterator[Path]:
+    """Yield a local file for exactly one of path, url or base64 data.
+
+    url and base64 sources are written to a temporary file named with the
+    extension their bytes declare, because instagrapi picks the upload format
+    from the suffix. The temporary file is removed once the send returns.
     """
-    if not username or not photo_path:
-        return {"success": False, "message": "Username and photo_path must be provided."}
-    
-    if not os.path.exists(photo_path):
-        return {"success": False, "message": f"Photo file not found: {photo_path}"}
-    
+    sources = [s for s in (path, url, data_base64) if s]
+    if len(sources) != 1:
+        raise ValueError(f"Specify exactly one of {kind}_path, {kind}_url or {kind}_base64.")
+    allowed = MEDIA_EXTENSIONS[kind]
+
+    if path:
+        local = Path(path)
+        if not local.exists():
+            raise ValueError(f"{kind.capitalize()} file not found on the server: {path}")
+        yield local
+        return
+
+    limit = MAX_MEDIA_BYTES[kind]
+    if url:
+        data = _fetch_media_url(url, limit)
+    else:
+        try:
+            data = base64.b64decode(data_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError(f"{kind}_base64 is not valid base64.")
+        if len(data) > limit:
+            raise ValueError(f"{kind.capitalize()} is larger than {limit // (1024 * 1024)} MB.")
+
+    suffix = _sniff_extension(data)
+    if suffix not in allowed:
+        raise ValueError(
+            f"Unsupported {kind} format; expected one of {', '.join(sorted(allowed))}."
+        )
+    with tempfile.TemporaryDirectory(prefix="ig-mcp-") as directory:
+        local = Path(directory) / f"upload{suffix}"
+        local.write_bytes(data)
+        yield local
+
+
+def _send_media(kind: str, username: str, thread_id: str, path: str, url: str, data_base64: str) -> Dict[str, Any]:
+    """Send a photo or video to one user or into a thread."""
+    if bool(username) == bool(thread_id):
+        return {"success": False, "message": "Specify username or thread_id, but not both."}
+    send = client.direct_send_photo if kind == "photo" else client.direct_send_video
     try:
-        user_id = client.user_id_from_username(username)
-        if not user_id:
-            return {"success": False, "message": f"User '{username}' not found."}
-        
-        result = client.direct_send_photo(Path(photo_path), [user_id])
+        with _media_file(kind, path, url, data_base64) as local:
+            if thread_id:
+                try:
+                    thread_ids = [int(thread_id)]
+                except ValueError:
+                    return {"success": False, "message": f"Invalid thread_id: '{thread_id}'."}
+                result = send(local, thread_ids=thread_ids)
+                sent_to = f"{kind.capitalize()} sent to thread."
+            else:
+                user_id = client.user_id_from_username(username)
+                if not user_id:
+                    return {"success": False, "message": f"User '{username}' not found."}
+                result = send(local, [user_id])
+                sent_to = f"{kind.capitalize()} sent to user."
         if result:
-            return {"success": True, "message": "Photo sent successfully.", "direct_message_id": getattr(result, 'id', None)}
-        else:
-            return {"success": False, "message": "Failed to send photo."}
+            return {"success": True, "message": sent_to, "direct_message_id": getattr(result, 'id', None)}
+        return {"success": False, "message": f"Failed to send {kind}."}
     except Exception as e:
         return {"success": False, "message": str(e)}
 
 
 @mcp.tool()
 @rate_limited("dm_send")
-def send_video_message(username: str, video_path: str) -> Dict[str, Any]:
-    """Send a video via Instagram direct message to a user by username.
+def send_photo_message(
+    username: str = "",
+    thread_id: str = "",
+    photo_path: str = "",
+    photo_url: str = "",
+    photo_base64: str = "",
+) -> Dict[str, Any]:
+    """Send a photo via Instagram direct message, to a user by username or into an existing thread.
+
+    Pass thread_id to post into a thread — the only way to reach a group chat. Use
+    list_chats to find it. Pass username instead to send to one person. Exactly one of
+    the two is required.
+
+    Give the photo as exactly one of photo_path, photo_url or photo_base64. photo_path
+    is read from the server's own filesystem, so a file on the caller's machine has to
+    be sent as photo_base64 (or hosted and sent as photo_url). JPG, PNG and WebP are
+    accepted, up to 25 MB.
 
     Args:
-        username: Instagram username of the recipient.
-        video_path: Path to the video file to send.
+        username: Instagram username of the recipient, for a one-to-one message.
+        thread_id: The thread to post into, for a group chat or any existing thread.
+        photo_path: Path to the photo on the server.
+        photo_url: http(s) url the server downloads the photo from.
+        photo_base64: The photo's bytes, base64-encoded.
     Returns:
         A dictionary with success status and a status message.
     """
-    if not username or not video_path:
-        return {"success": False, "message": "Username and video_path must be provided."}
-    
-    if not os.path.exists(video_path):
-        return {"success": False, "message": f"Video file not found: {video_path}"}
-    
-    try:
-        user_id = client.user_id_from_username(username)
-        if not user_id:
-            return {"success": False, "message": f"User '{username}' not found."}
+    return _send_media("photo", username, thread_id, photo_path, photo_url, photo_base64)
 
-        result = client.direct_send_video(Path(video_path), [user_id])
-        if result:
-            return {"success": True, "message": "Video sent successfully.", "direct_message_id": getattr(result, 'id', None)}
-        else:
-            return {"success": False, "message": "Failed to send video."}
-    except Exception as e:
-        return {"success": False, "message": str(e)}
+
+@mcp.tool()
+@rate_limited("dm_send")
+def send_video_message(
+    username: str = "",
+    thread_id: str = "",
+    video_path: str = "",
+    video_url: str = "",
+    video_base64: str = "",
+) -> Dict[str, Any]:
+    """Send a video via Instagram direct message, to a user by username or into an existing thread.
+
+    Pass thread_id to post into a thread — the only way to reach a group chat. Use
+    list_chats to find it. Pass username instead to send to one person. Exactly one of
+    the two is required.
+
+    Give the video as exactly one of video_path, video_url or video_base64. video_path
+    is read from the server's own filesystem, so a file on the caller's machine has to
+    be sent as video_base64 (or hosted and sent as video_url). Only H.264 MP4 is
+    accepted, up to 100 MB.
+
+    Args:
+        username: Instagram username of the recipient, for a one-to-one message.
+        thread_id: The thread to post into, for a group chat or any existing thread.
+        video_path: Path to the video on the server.
+        video_url: http(s) url the server downloads the video from.
+        video_base64: The video's bytes, base64-encoded.
+    Returns:
+        A dictionary with success status and a status message.
+    """
+    return _send_media("video", username, thread_id, video_path, video_url, video_base64)
 
 
 @mcp.tool()

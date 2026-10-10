@@ -373,8 +373,8 @@ Below is a list of all available tools and what they do:
 | `instagram_login`           | Sign in, optionally completing 2FA with a code the user reads off their phone. Always available. |
 | `send_message`              | Send a direct message, to a user by username or into a thread by `thread_id` (groups included). |
 | `reply_to_message`          | Send a quote reply to a specific message in a thread, rendered with the original quoted above it. |
-| `send_photo_message`        | Send a photo as an Instagram direct message to a user by username.                            |
-| `send_video_message`        | Send a video as an Instagram direct message to a user by username.                            |
+| `send_photo_message`        | Send a photo to a user or into a thread by `thread_id`, from a server path, a url or base64.   |
+| `send_video_message`        | Send an MP4 to a user or into a thread by `thread_id`, from a server path, a url or base64.    |
 | `list_chats`                | Get Instagram Direct Message threads (chats) from your account, with optional filters/limits.  |
 | `list_messages`             | Get messages from a specific Instagram Direct Message thread by thread ID. Now exposes `item_type` and shared post/reel info for each message. Use this to determine which download tool to use. |
 | `download_media_from_message` | Download a direct-uploaded photo or video from a DM message (not for shared posts/reels/clips). |
