@@ -375,6 +375,10 @@ Below is a list of all available tools and what they do:
 | `reply_to_message`          | Send a quote reply to a specific message in a thread, rendered with the original quoted above it. |
 | `send_photo_message`        | Send a photo to a user or into a thread by `thread_id`, from a server path, a url or base64.   |
 | `send_video_message`        | Send an MP4 to a user or into a thread by `thread_id`, from a server path, a url or base64.    |
+| `post_photo`                | Publish one photo to your own feed: `caption` plus one of `photo_path`, `photo_url` or `photo_base64`, and an optional `location`. Returns `media_id`, `code`, `url` and the `location` tagged. |
+| `post_carousel`             | Publish 2 to 10 photos as one carousel, in order: `caption` plus `items`, each `{photo_path \| photo_url \| photo_base64}`, and an optional `location`. Returns `media_id`, `code`, `url` and the `location` tagged. |
+| `post_story`                | Publish one photo or MP4 (60 s max) to your story: one of `photo_path`, `photo_url`, `photo_base64`, `video_path`, `video_url` or `video_base64`. `caption` is accepted but not shown. Non-9:16 media is padded onto a 1080x1920 canvas. Returns `media_id`, `code` and `padded`. Limited to 1 per 5 minutes and 10 per 24 hours. |
+| `search_locations`          | Search Instagram places to tag in a feed post: `query`, optional `lat`/`lng` and `count` (default 5). Returns each candidate's `pk`, `name`, `address`, `city`, `lat` and `lng`. Read-only; not counted against feed publishing. |
 | `list_chats`                | Get Instagram Direct Message threads (chats) from your account, with optional filters/limits.  |
 | `list_messages`             | Get messages from a specific Instagram Direct Message thread by thread ID. Now exposes `item_type` and shared post/reel info for each message. Use this to determine which download tool to use. |
 | `download_media_from_message` | Download a direct-uploaded photo or video from a DM message (not for shared posts/reels/clips). |
@@ -400,6 +404,38 @@ Below is a list of all available tools and what they do:
 | `get_user_followers`        | Get a list of followers for a specific Instagram user by username.                             |
 | `get_user_following`        | Get a list of users that a specific Instagram user is following by username.                   |
 | `get_user_posts`            | Get recent posts from a specific Instagram user by username.                                   |
+
+**Feed publishing.** `post_photo` and `post_carousel` take the same photo sources and 25 MB limit as
+`send_photo_message`. JPG, PNG, WebP and HEIC/HEIF are accepted and uploaded as JPEG (HEIC is
+converted for the DM photo tools too). Each photo's aspect ratio must be between 4:5 and 1.91:1;
+anything outside is refused with its actual ratio, never cropped. Both tools share a `feed_publish`
+rate limit, separate from DMs: at most **1 post per 10 minutes and 4 per 24 hours**, overridable with
+`IG_RATE_LIMIT_FEED_PUBLISH_PER_10_MINUTES` and `IG_RATE_LIMIT_FEED_PUBLISH_PER_DAY`. A call over the
+limit returns `success: false` with `retry_at`, the time the next post is allowed. Input errors are
+reported before a slot is spent.
+
+**Locations.** `post_photo` and `post_carousel` take an optional `location`: `{"pk": "..."}`, a pk
+from `search_locations` used as is, or `{"name": "Grace Bay"}`, optionally with `"lat"` and `"lng"`
+to search near a point. A name takes the exact (case-insensitive) match, else the top result, and
+the reply's `location` (`pk`, `name`, `lat`, `lng`) shows what was tagged. A name that matches
+nothing returns `success: false` before anything is uploaded, so a post never goes up untagged.
+`post_story` takes no location.
+
+**Errors after publishing.** instagrapi makes more requests after a post is configured, and one of
+those failing used to report a failure for a post that was live. When an upload raises, the server
+checks the account's three newest posts for one taken since the call started, of the same kind and
+with the same caption. If there is one, the reply is the normal success plus a `warning` with the
+error; if not, it is the failure. The upload is never retried.
+
+**Stories.** `post_story` takes the same photo sources and formats as `post_photo`, or an MP4 of up
+to 100 MB and **60 seconds**; a longer video is refused with its length before anything is uploaded.
+Stories are 9:16: a photo or video of any other shape (a 4:3 phone frame, say) is fitted onto a black
+1080x1920 canvas, never cropped or refused, and the response has `padded: true` and says so. Videos
+are re-encoded with the ffmpeg bundled in the `imageio-ffmpeg` package, so no system ffmpeg is needed.
+instagrapi has no text sticker for stories, so `caption` is ignored. Stories have their own
+`story_publish` rate limit, separate from DMs and feed posts: at most **1 per 5 minutes and 10 per 24
+hours**, overridable with `IG_RATE_LIMIT_STORY_PUBLISH_PER_5_MINUTES` and
+`IG_RATE_LIMIT_STORY_PUBLISH_PER_DAY`. A blocked call returns `retry_at`, like the feed tools.
 
 
 ---

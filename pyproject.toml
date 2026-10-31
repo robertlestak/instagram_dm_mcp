@@ -8,7 +8,14 @@ requires-python = ">=3.11"
 # requirements.txt carries the fully pinned set for plain pip installs.
 dependencies = [
     "fastmcp==3.4.7",
+    "imageio-ffmpeg==0.6.0",
     "instagrapi==2.18.14",
     "pillow>=8.1.1",
+    "pillow-heif==1.8.1",
     "python-dotenv==1.2.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
 ]

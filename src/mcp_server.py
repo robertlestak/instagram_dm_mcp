@@ -3,26 +3,37 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.middleware import Middleware
 from instagrapi import Client
+from instagrapi.types import Location
 from instagrapi.exceptions import (
     AccountSuspended,
     BadPassword,
+    ChallengeError,
     ChallengeRequired,
     ClientLoginRequired,
+    FeedbackRequired,
     LoginRequired,
+    PleaseWaitFewMinutes,
+    RateLimitError,
     SentryBlock,
     TwoFactorRequired,
 )
+import imageio_ffmpeg
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
 import argparse
 import base64
 import binascii
 import ipaddress
 import sys
-from typing import Optional, List, Dict, Any, Iterator
+from typing import Optional, List, Dict, Any, Iterator, Tuple
 import json
 import os
 import re
+import subprocess
 import tempfile
-from contextlib import contextmanager
+import time
+from functools import partial
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from urllib.parse import unquote
 from dotenv import load_dotenv
@@ -41,6 +52,9 @@ load_dotenv()
 # sign-in trail.
 configure_logging()
 logger = logging.getLogger(__name__)
+
+# Lets Pillow open HEIC/HEIF, the format iPhone originals come in.
+register_heif_opener()
 
 INSTRUCTIONS = """
 This server is used to send messages to a user on Instagram.
@@ -709,7 +723,11 @@ def reply_to_message(thread_id: str, message_id: str, message: str) -> Dict[str,
 # a file it just made is on its own disk, not this container's. A url covers
 # anything already hosted; base64 covers a file that only exists client-side.
 MAX_MEDIA_BYTES = {"photo": 25 * 1024 * 1024, "video": 100 * 1024 * 1024}
-MEDIA_EXTENSIONS = {"photo": {".jpg", ".jpeg", ".png", ".webp"}, "video": {".mp4"}}
+MEDIA_EXTENSIONS = {"photo": {".jpg", ".jpeg", ".png", ".webp", ".heic"}, "video": {".mp4"}}
+
+# ISO-BMFF major brands of HEIF stills. MP4 shares the container, so the brand
+# is the only way to tell a HEIC photo from a video by its bytes.
+HEIF_BRANDS = {b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"msf1"}
 
 
 def _sniff_extension(data: bytes) -> Optional[str]:
@@ -721,8 +739,25 @@ def _sniff_extension(data: bytes) -> Optional[str]:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
     if data[4:8] == b"ftyp":
-        return ".mp4"
+        return ".heic" if data[8:12] in HEIF_BRANDS else ".mp4"
     return None
+
+
+def _is_heif(local: Path) -> bool:
+    with local.open("rb") as f:
+        return _sniff_extension(f.read(12)) == ".heic"
+
+
+def _heif_to_jpeg(source: Path, directory: Path) -> Path:
+    """Convert a HEIC/HEIF photo to JPEG, which instagrapi and Instagram take.
+
+    pillow-heif applies the file's own rotation while decoding, so the pixels
+    come out upright and no EXIF orientation is carried over to rotate them twice.
+    """
+    target = directory / f"{source.stem}-converted.jpg"
+    with Image.open(source) as image:
+        image.convert("RGB").save(target, "JPEG", quality=95)
+    return target
 
 
 def _fetch_media_url(url: str, limit: int) -> bytes:
@@ -746,7 +781,8 @@ def _media_file(kind: str, path: str, url: str, data_base64: str) -> Iterator[Pa
 
     url and base64 sources are written to a temporary file named with the
     extension their bytes declare, because instagrapi picks the upload format
-    from the suffix. The temporary file is removed once the send returns.
+    from the suffix. A HEIC/HEIF photo, from any source, is converted to JPEG
+    first. Temporary files are removed once the send returns.
     """
     sources = [s for s in (path, url, data_base64) if s]
     if len(sources) != 1:
@@ -757,28 +793,31 @@ def _media_file(kind: str, path: str, url: str, data_base64: str) -> Iterator[Pa
         local = Path(path)
         if not local.exists():
             raise ValueError(f"{kind.capitalize()} file not found on the server: {path}")
-        yield local
-        return
-
-    limit = MAX_MEDIA_BYTES[kind]
-    if url:
-        data = _fetch_media_url(url, limit)
+        data = None
     else:
-        try:
-            data = base64.b64decode(data_base64, validate=True)
-        except (binascii.Error, ValueError):
-            raise ValueError(f"{kind}_base64 is not valid base64.")
-        if len(data) > limit:
-            raise ValueError(f"{kind.capitalize()} is larger than {limit // (1024 * 1024)} MB.")
+        limit = MAX_MEDIA_BYTES[kind]
+        if url:
+            data = _fetch_media_url(url, limit)
+        else:
+            try:
+                data = base64.b64decode(data_base64, validate=True)
+            except (binascii.Error, ValueError):
+                raise ValueError(f"{kind}_base64 is not valid base64.")
+            if len(data) > limit:
+                raise ValueError(f"{kind.capitalize()} is larger than {limit // (1024 * 1024)} MB.")
 
-    suffix = _sniff_extension(data)
-    if suffix not in allowed:
-        raise ValueError(
-            f"Unsupported {kind} format; expected one of {', '.join(sorted(allowed))}."
-        )
+        suffix = _sniff_extension(data)
+        if suffix not in allowed:
+            raise ValueError(
+                f"Unsupported {kind} format; expected one of {', '.join(sorted(allowed))}."
+            )
+
     with tempfile.TemporaryDirectory(prefix="ig-mcp-") as directory:
-        local = Path(directory) / f"upload{suffix}"
-        local.write_bytes(data)
+        if data is not None:
+            local = Path(directory) / f"upload{suffix}"
+            local.write_bytes(data)
+        if kind == "photo" and _is_heif(local):
+            local = _heif_to_jpeg(local, Path(directory))
         yield local
 
 
@@ -826,8 +865,8 @@ def send_photo_message(
 
     Give the photo as exactly one of photo_path, photo_url or photo_base64. photo_path
     is read from the server's own filesystem, so a file on the caller's machine has to
-    be sent as photo_base64 (or hosted and sent as photo_url). JPG, PNG and WebP are
-    accepted, up to 25 MB.
+    be sent as photo_base64 (or hosted and sent as photo_url). JPG, PNG, WebP and
+    HEIC are accepted, up to 25 MB; HEIC is converted to JPEG before sending.
 
     Args:
         username: Instagram username of the recipient, for a one-to-one message.
@@ -871,6 +910,569 @@ def send_video_message(
         A dictionary with success status and a status message.
     """
     return _send_media("video", username, thread_id, video_path, video_url, video_base64)
+
+
+# Instagram's feed accepts width:height from 4:5 (portrait) to 1.91:1
+# (landscape). Anything outside is refused by Instagram or silently cropped, and
+# which part survives a crop is a decision for the person composing the post.
+FEED_MIN_RATIO = (4, 5)
+FEED_MAX_RATIO = (191, 100)
+CAROUSEL_MIN_ITEMS = 2
+CAROUSEL_MAX_ITEMS = 10
+ORIENTATION_TAG = 0x0112
+
+
+def _instagram_error(e: Exception) -> Dict[str, Any]:
+    """Turn an instagrapi failure into the server's standard tool error.
+
+    Feed uploads hit Instagram's account-protection paths more than any other
+    call, and its raw exceptions say little about what to do next. These name
+    the fix, and a dead session also flips AuthState so the other tools stop
+    being attempted on it.
+    """
+    if isinstance(e, (LoginRequired, ClientLoginRequired)):
+        AUTH.set("needs_login", f"Instagram ended the session: {type(e).__name__}.")
+        return {
+            "success": False,
+            "message": (
+                "Instagram session has expired. Call instagram_auth_status for the next step; "
+                "nothing was published."
+            ),
+        }
+    if isinstance(e, ChallengeError):
+        return {
+            "success": False,
+            "message": (
+                f"Instagram raised a checkpoint ({type(e).__name__}). A person has to open "
+                "the Instagram app or instagram.com and clear it before retrying."
+            ),
+        }
+    if isinstance(e, (PleaseWaitFewMinutes, RateLimitError, FeedbackRequired, SentryBlock)):
+        return {
+            "success": False,
+            "rate_limited": True,
+            "message": (
+                f"Instagram is rate-limiting this account ({type(e).__name__}: {e}). "
+                "Wait before trying again; retrying now makes a block more likely."
+            ),
+        }
+    return {"success": False, "message": str(e)}
+
+
+def _upright(image: Image.Image) -> Tuple[Image.Image, bool]:
+    """The image as it is shown, with its EXIF rotation applied, and whether it had one."""
+    rotated = image.getexif().get(ORIENTATION_TAG, 1) != 1
+    return (ImageOps.exif_transpose(image) if rotated else image), rotated
+
+
+def _is_upright_jpeg(source: Path, image: Image.Image, rotated: bool) -> bool:
+    return image.format == "JPEG" and not rotated and source.suffix.lower() in {".jpg", ".jpeg"}
+
+
+def _feed_jpeg(source: Path, target: Path, label: str) -> Path:
+    """Check a photo fits the feed and return it as an upright JPEG, at target if re-encoded.
+
+    instagrapi refuses PNG for feed posts, and an EXIF-rotated JPEG would be
+    measured and shown sideways, so anything but an upright JPEG is re-encoded.
+    Never crops: an out-of-range ratio is an error naming it.
+    """
+    with Image.open(source) as image:
+        upright, rotated = _upright(image)
+        width, height = upright.size
+        if width * FEED_MIN_RATIO[1] < height * FEED_MIN_RATIO[0] or (
+            width * FEED_MAX_RATIO[1] > height * FEED_MAX_RATIO[0]
+        ):
+            raise ValueError(
+                f"{label} is {width}x{height}, an aspect ratio of {width / height:.2f}:1. "
+                "Instagram feed posts must be between 4:5 (0.80:1) and 1.91:1; crop it "
+                "before posting."
+            )
+        if _is_upright_jpeg(source, image, rotated):
+            return source
+        upright.convert("RGB").save(target, "JPEG", quality=95)
+        return target
+
+
+def _published(media, location: Optional[Location] = None) -> Dict[str, Any]:
+    result = {
+        "success": True,
+        "message": "Published to the feed.",
+        "media_id": str(media.id),
+        "code": media.code,
+        "url": f"https://www.instagram.com/p/{media.code}/",
+    }
+    if location is not None:
+        result["location"] = {"pk": str(location.pk), "name": location.name, "lat": location.lat, "lng": location.lng}
+    return result
+
+
+def _location_candidate(location: Location) -> Dict[str, Any]:
+    return {
+        "pk": str(location.pk),
+        "name": location.name,
+        "address": location.address or "",
+        "city": location.city or "",
+        "lat": location.lat,
+        "lng": location.lng,
+    }
+
+
+def _search_places(query: str, lat: Optional[float], lng: Optional[float]) -> List[Location]:
+    # Without coordinates instagrapi's own default point is used; the query
+    # still finds named places elsewhere, just ranked with less help.
+    if lat is None or lng is None:
+        return client.fbsearch_places(query)
+    return client.fbsearch_places(query, float(lat), float(lng))
+
+
+class NoLocationMatch(ValueError):
+    def __init__(self, message: str, candidates: List[Dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.candidates = candidates
+
+
+def _resolve_location(location: Optional[Dict[str, Any]]) -> Optional[Location]:
+    """Turn the tools' location argument into a complete instagrapi Location.
+
+    Runs before anything is uploaded, so a post is never published without the
+    location that was asked for: anything that cannot be resolved raises.
+    """
+    if location is None:
+        return None
+    if not isinstance(location, dict):
+        raise ValueError('location must be an object: {"pk": ...} or {"name": ..., "lat": ..., "lng": ...}.')
+    unknown = set(location) - {"pk", "name", "lat", "lng"}
+    if unknown:
+        raise ValueError(f"location has unsupported keys {', '.join(sorted(unknown))}.")
+    pk, name = location.get("pk"), location.get("name")
+    if bool(pk) == bool(name):
+        raise ValueError('location needs exactly one of "pk" or "name".')
+    if pk:
+        if set(location) != {"pk"}:
+            raise ValueError('A location "pk" is used as is; drop lat and lng.')
+        return client.location_complete(client.location_info(int(pk)))
+    lat, lng = location.get("lat"), location.get("lng")
+    if (lat is None) != (lng is None):
+        raise ValueError("location lat and lng go together; give both or neither.")
+    found = _search_places(str(name), lat, lng)
+    if not found:
+        raise NoLocationMatch(
+            f'No Instagram location matches "{name}". Nothing was published; use '
+            "search_locations to find the place and pass its pk.",
+            [],
+        )
+    wanted = str(name).strip().casefold()
+    best = next((place for place in found if (place.name or "").strip().casefold() == wanted), found[0])
+    return client.location_complete(best)
+
+
+# Instagram's media_type for what photo_upload and album_upload publish.
+MEDIA_TYPE_PHOTO = 1
+MEDIA_TYPE_ALBUM = 8
+# taken_at is Instagram's clock, the call start is ours; allow them to disagree.
+PUBLISHED_CLOCK_SKEW_SECONDS = 120
+
+
+def _published_anyway(started: float, media_type: int, caption: str):
+    """The post a failed upload call made anyway, if the account's newest media shows one.
+
+    instagrapi makes more requests after a post is configured, and one of
+    those failing (a 404 from qe/expose, for one) raises although the post is
+    live. Retrying would publish it twice, so look for it instead.
+    """
+    try:
+        medias = client.user_medias(client.user_id, 3)
+    except Exception:  # noqa: BLE001
+        logger.warning("Could not check recent media after a failed upload", exc_info=True)
+        return None
+    for media in medias:
+        if (
+            media.media_type == media_type
+            and media.taken_at.timestamp() >= started - PUBLISHED_CLOCK_SKEW_SECONDS
+            and (media.caption_text or "").strip() == caption.strip()
+        ):
+            return media
+    return None
+
+
+def _upload(upload: partial, media_type: int, caption: str, location: Optional[Location]) -> Dict[str, Any]:
+    started = time.time()
+    try:
+        if location is None:
+            return _published(upload(caption))
+        return _published(upload(caption, location=location), location)
+    except Exception as e:  # noqa: BLE001
+        media = _published_anyway(started, media_type, caption)
+        if media is None:
+            return _instagram_error(e)
+        logger.warning("Upload raised after publishing %s: %s", media.code, e)
+        result = _published(media, location)
+        result["warning"] = f"Published, but Instagram returned an error afterwards: {e}"
+        return result
+
+
+# The slot is reserved here rather than on the tools, so a call refused for bad
+# input does not spend one of the day's few publishes.
+@rate_limited("feed_publish")
+def _publish_photo(path: Path, caption: str, location: Optional[Location] = None) -> Dict[str, Any]:
+    return _upload(partial(client.photo_upload, path), MEDIA_TYPE_PHOTO, caption, location)
+
+
+@rate_limited("feed_publish")
+def _publish_album(paths: List[Path], caption: str, location: Optional[Location] = None) -> Dict[str, Any]:
+    return _upload(partial(client.album_upload, paths), MEDIA_TYPE_ALBUM, caption, location)
+
+
+@mcp.tool()
+def post_photo(
+    caption: str = "",
+    photo_path: str = "",
+    photo_url: str = "",
+    photo_base64: str = "",
+    location: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Publish a single photo to this account's own Instagram feed.
+
+    Give the photo as exactly one of photo_path, photo_url or photo_base64, with the
+    same rules as send_photo_message: JPG, PNG, WebP or HEIC up to 25 MB, converted
+    to JPEG before upload. Its aspect ratio must be between 4:5 (portrait) and
+    1.91:1 (landscape); nothing is cropped, an image outside that is refused.
+
+    location tags the post with a place: either {"pk": "<pk>"} from search_locations,
+    used as is, or {"name": "Grace Bay"}, optionally with "lat" and "lng" to narrow
+    the search. A name takes the exact (case-insensitive) match, else the top result;
+    a name that matches nothing is refused with success false before anything is
+    uploaded. The reply's location is the place actually tagged.
+
+    Feed publishing is paced to protect the account: at most 1 post per 10 minutes
+    and 4 per 24 hours across post_photo and post_carousel. A call over the limit
+    returns success false with retry_at, the time the next post is allowed.
+
+    Args:
+        caption: The post's caption.
+        photo_path: Path to the photo on the server.
+        photo_url: http(s) url the server downloads the photo from.
+        photo_base64: The photo's bytes, base64-encoded.
+        location: Optional place to tag, {"pk": ...} or {"name": ..., "lat": ..., "lng": ...}.
+    Returns:
+        A dictionary with success, media_id, code and url (https://www.instagram.com/p/<code>/),
+        location ({pk, name, lat, lng}) when one was tagged, and warning when Instagram
+        raised an error after the post went up.
+    """
+    try:
+        with ExitStack() as stack:
+            local = stack.enter_context(_media_file("photo", photo_path, photo_url, photo_base64))
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ig-mcp-")))
+            jpeg = _feed_jpeg(local, directory / "feed.jpg", "The photo")
+            place = _resolve_location(location)
+            if place is None:
+                return _publish_photo(jpeg, caption)
+            return _publish_photo(jpeg, caption, place)
+    except NoLocationMatch as e:
+        return {"success": False, "message": str(e), "candidates": e.candidates}
+    except Exception as e:  # noqa: BLE001
+        return _instagram_error(e)
+
+
+@mcp.tool()
+def post_carousel(
+    caption: str = "",
+    items: Optional[List[Dict[str, str]]] = None,
+    location: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Publish 2 to 10 photos as one carousel post on this account's own feed.
+
+    items is the slides in order, each an object with exactly one of photo_path,
+    photo_url or photo_base64, under the same rules as post_photo (JPG, PNG, WebP or
+    HEIC up to 25 MB, aspect ratio between 4:5 and 1.91:1, never cropped). Every
+    item is checked before anything is uploaded. Video slides are not supported.
+
+    location tags the post with a place, as in post_photo: {"pk": ...} or
+    {"name": ..., "lat": ..., "lng": ...}, refused before upload if nothing matches.
+
+    Shares post_photo's pacing: at most 1 post per 10 minutes and 4 per 24 hours.
+    A call over the limit returns success false with retry_at.
+
+    Args:
+        caption: The post's caption.
+        items: The slides, e.g. [{"photo_url": "https://..."}, {"photo_path": "/data/b.heic"}].
+        location: Optional place to tag, {"pk": ...} or {"name": ..., "lat": ..., "lng": ...}.
+    Returns:
+        A dictionary with success, media_id, code and url (https://www.instagram.com/p/<code>/),
+        location ({pk, name, lat, lng}) when one was tagged, and warning when Instagram
+        raised an error after the post went up.
+    """
+    items = items or []
+    if not CAROUSEL_MIN_ITEMS <= len(items) <= CAROUSEL_MAX_ITEMS:
+        return {
+            "success": False,
+            "message": (
+                f"A carousel needs {CAROUSEL_MIN_ITEMS} to {CAROUSEL_MAX_ITEMS} items; got "
+                f"{len(items)}. Use post_photo for a single photo."
+            ),
+        }
+    try:
+        with ExitStack() as stack:
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ig-mcp-")))
+            paths = []
+            for number, item in enumerate(items, start=1):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Item {number} must be an object with photo_path, photo_url or photo_base64.")
+                unknown = set(item) - {"photo_path", "photo_url", "photo_base64"}
+                if unknown:
+                    raise ValueError(
+                        f"Item {number} has unsupported keys {', '.join(sorted(unknown))}; "
+                        "only photos are supported."
+                    )
+                try:
+                    local = stack.enter_context(_media_file(
+                        "photo",
+                        item.get("photo_path", ""),
+                        item.get("photo_url", ""),
+                        item.get("photo_base64", ""),
+                    ))
+                except ValueError as e:
+                    raise ValueError(f"Item {number}: {e}") from e
+                paths.append(_feed_jpeg(local, directory / f"feed-{number}.jpg", f"Item {number}"))
+            place = _resolve_location(location)
+            if place is None:
+                return _publish_album(paths, caption)
+            return _publish_album(paths, caption, place)
+    except NoLocationMatch as e:
+        return {"success": False, "message": str(e), "candidates": e.candidates}
+    except Exception as e:  # noqa: BLE001
+        return _instagram_error(e)
+
+
+@mcp.tool()
+@rate_limited("search")
+def search_locations(
+    query: str,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    count: int = 5,
+) -> Dict[str, Any]:
+    """Search Instagram's places, to pick the exact location to tag in post_photo or post_carousel.
+
+    Pass a candidate's pk as location {"pk": ...} to tag exactly that place. This is a
+    read-only search and does not count against the feed publishing limit.
+
+    Args:
+        query: Place name to search for, e.g. "Carrizo Plain National Monument".
+        lat: Optional latitude to search near; give it with lng.
+        lng: Optional longitude to search near; give it with lat.
+        count: Maximum number of candidates to return (default 5).
+    Returns:
+        A dictionary with success and locations, each with pk, name, address, city, lat and lng.
+    """
+    if not query:
+        return {"success": False, "message": "Search query must be provided."}
+    if (lat is None) != (lng is None):
+        return {"success": False, "message": "lat and lng go together; give both or neither."}
+    try:
+        found = _search_places(query, lat, lng)[: max(int(count), 0)]
+        locations = [_location_candidate(place) for place in found]
+        return {"success": True, "locations": locations, "count": len(locations)}
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "message": str(e)}
+
+
+# Stories are shown full-screen at 9:16. Phone cameras mostly shoot 4:3, so a
+# source of any other shape is fitted onto a black canvas of this size rather
+# than refused, and never cropped. Within 1% of 9:16 counts as 9:16, so an
+# odd pixel of rounding does not add a border.
+STORY_SIZE = (1080, 1920)
+STORY_RATIO_TOLERANCE = 0.01
+STORY_MAX_VIDEO_SECONDS = 60
+STORY_SOURCES = ("photo_path", "photo_url", "photo_base64", "video_path", "video_url", "video_base64")
+# Fit inside the canvas, centre it on black, and leave the pixels square.
+STORY_PAD_FILTER = (
+    f"scale={STORY_SIZE[0]}:{STORY_SIZE[1]}:force_original_aspect_ratio=decrease,"
+    f"pad={STORY_SIZE[0]}:{STORY_SIZE[1]}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+)
+
+
+def _is_story_ratio(width: int, height: int) -> bool:
+    return abs((width * 16) / (height * 9) - 1) <= STORY_RATIO_TOLERANCE
+
+
+def _padded_note(width: int, height: int) -> str:
+    return (
+        f" The {width}x{height} source is not 9:16, so it was padded onto a "
+        f"{STORY_SIZE[0]}x{STORY_SIZE[1]} black canvas."
+    )
+
+
+def _story_photo(source: Path, target: Path) -> Tuple[Path, Optional[Tuple[int, int]]]:
+    """Return the photo as an upright JPEG for a story, and its size if it had to be padded."""
+    with Image.open(source) as image:
+        upright, rotated = _upright(image)
+        width, height = upright.size
+        if _is_story_ratio(width, height):
+            if _is_upright_jpeg(source, image, rotated):
+                return source, None
+            upright.convert("RGB").save(target, "JPEG", quality=95)
+            return target, None
+        fitted = ImageOps.contain(upright.convert("RGB"), STORY_SIZE, Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", STORY_SIZE, (0, 0, 0))
+        canvas.paste(fitted, ((STORY_SIZE[0] - fitted.width) // 2, (STORY_SIZE[1] - fitted.height) // 2))
+        canvas.save(target, "JPEG", quality=95)
+        return target, (width, height)
+
+
+def _ffmpeg(*args: str) -> None:
+    """Run the ffmpeg that ships with imageio-ffmpeg, so no system install is needed."""
+    result = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y", *args],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"Could not process the video: {result.stderr.strip()[-500:]}")
+
+
+def _video_info(source: Path) -> Dict[str, Any]:
+    """The video's duration and its size as displayed, after any rotation flag."""
+    try:
+        frames = imageio_ffmpeg.read_frames(str(source))
+        try:
+            meta = next(frames)
+        finally:
+            frames.close()
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"Could not read the video; it must be an MP4. ({e})") from e
+    if not meta.get("duration") or not meta.get("size"):
+        raise ValueError("Could not read the video's length and size; it must be an MP4.")
+    return meta
+
+
+def _story_video(source: Path, directory: Path) -> Tuple[Path, Path, Optional[Tuple[int, int]]]:
+    """Check a video fits a story; return it, a thumbnail and its size if it had to be padded.
+
+    The thumbnail is cut here so that instagrapi does not need MoviePy to make one.
+    A rotated video is re-encoded upright even when it is already 9:16, because
+    instagrapi reports the stored, unrotated size to Instagram.
+    """
+    if source.suffix.lower() not in MEDIA_EXTENSIONS["video"]:
+        raise ValueError(f"Unsupported video format {source.suffix or '(none)'}; stories take MP4.")
+    meta = _video_info(source)
+    duration = meta["duration"]
+    if duration > STORY_MAX_VIDEO_SECONDS:
+        raise ValueError(
+            f"The video is {duration:.1f} seconds long; stories take at most "
+            f"{STORY_MAX_VIDEO_SECONDS} seconds. Trim it before posting."
+        )
+    width, height = meta["size"]
+    padded = None if _is_story_ratio(width, height) else (width, height)
+    if padded or tuple(meta["size"]) != tuple(meta["source_size"]):
+        rendered = directory / "story.mp4"
+        _ffmpeg(
+            "-i", str(source), "-vf", STORY_PAD_FILTER,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-movflags", "+faststart", str(rendered),
+        )
+        source = rendered
+    thumbnail = directory / "story-thumbnail.jpg"
+    _ffmpeg("-ss", f"{duration / 2:.3f}", "-i", str(source), "-frames:v", "1", "-q:v", "2", str(thumbnail))
+    return source, thumbnail, padded
+
+
+# As with the feed, the slot is reserved only once the media is ready, so a
+# refused source does not spend one.
+@rate_limited("story_publish")
+def _publish_story(kind: str, path: Path, thumbnail: Optional[Path]) -> Dict[str, Any]:
+    try:
+        if kind == "photo":
+            story = client.photo_upload_to_story(path)
+        else:
+            story = client.video_upload_to_story(path, thumbnail=thumbnail)
+        return {
+            "success": True,
+            "message": "Published to your story.",
+            "media_id": str(story.id),
+            "code": story.code,
+        }
+    except Exception as e:  # noqa: BLE001
+        return _instagram_error(e)
+
+
+@mcp.tool()
+def post_story(
+    photo_path: str = "",
+    photo_url: str = "",
+    photo_base64: str = "",
+    video_path: str = "",
+    video_url: str = "",
+    video_base64: str = "",
+    caption: str = "",
+) -> Dict[str, Any]:
+    """Publish a photo or a short video to this account's own Instagram story.
+
+    Give the media as exactly one of photo_path, photo_url, photo_base64, video_path,
+    video_url or video_base64, with the same rules as send_photo_message and
+    send_video_message. Photos: JPG, PNG, WebP or HEIC up to 25 MB, converted to JPEG.
+    Videos: MP4 up to 100 MB and at most 60 seconds; a longer one is refused.
+
+    Stories are 9:16. A source of any other shape (a 4:3 phone photo, say) is fitted
+    onto a black 1080x1920 canvas, never cropped, and the response says so with
+    padded true.
+
+    caption is accepted but not shown: instagrapi 2.18.14 has no text sticker for
+    photo or video stories, so it is ignored rather than failing the post.
+
+    Stories are paced separately from DMs and feed posts: at most 1 per 5 minutes and
+    10 per 24 hours. A call over the limit returns success false with retry_at, the
+    time the next story is allowed.
+
+    Args:
+        photo_path: Path to the photo on the server.
+        photo_url: http(s) url the server downloads the photo from.
+        photo_base64: The photo's bytes, base64-encoded.
+        video_path: Path to the MP4 on the server.
+        video_url: http(s) url the server downloads the MP4 from.
+        video_base64: The MP4's bytes, base64-encoded.
+        caption: Ignored; see above.
+    Returns:
+        A dictionary with success, media_id, code and padded.
+    """
+    given = [name for name, value in zip(STORY_SOURCES, (
+        photo_path, photo_url, photo_base64, video_path, video_url, video_base64,
+    )) if value]
+    if len(given) != 1:
+        return {
+            "success": False,
+            "message": (
+                "Specify exactly one of photo_path, photo_url, photo_base64, video_path, "
+                f"video_url or video_base64; got {len(given)}."
+            ),
+        }
+    kind = "photo" if given[0].startswith("photo") else "video"
+    try:
+        # imageio-ffmpeg and instagrapi's video upload print progress to stdout,
+        # which is the JSON-RPC channel under the stdio transport.
+        with ExitStack() as stack:
+            stack.enter_context(redirect_stdout(sys.stderr))
+            if kind == "photo":
+                local = stack.enter_context(_media_file("photo", photo_path, photo_url, photo_base64))
+            else:
+                local = stack.enter_context(_media_file("video", video_path, video_url, video_base64))
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ig-mcp-")))
+            if kind == "photo":
+                media, padded = _story_photo(local, directory / "story.jpg")
+                thumbnail = None
+            else:
+                media, thumbnail, padded = _story_video(local, directory)
+            result = _publish_story(kind, media, thumbnail)
+    except Exception as e:  # noqa: BLE001
+        return _instagram_error(e)
+    if result.get("success"):
+        result["padded"] = padded is not None
+        if padded:
+            result["message"] += _padded_note(*padded)
+        if caption:
+            result["message"] += " The caption was not shown: stories have no caption."
+    return result
 
 
 @mcp.tool()

@@ -13,17 +13,24 @@ since the HTTP transport lets several callers share one server.
 
 Per-category defaults (conservative; Instagram's real limits are higher):
 
-  category   per_minute  per_hour  per_day  jitter
-  dm_send         2          20       80    1.5-4.0s
-  like            6          30      200    0.5-2.0s
-  search         30         200     1000    0.0-0.5s
-  lookup         30         300     2000    0.0-0.5s
-  modify         10         100      500    0.0-0.5s
-  login           4          10       20    0.0-0.5s
+  category       per_minute  per_5_minutes  per_10_minutes  per_hour  per_day  jitter
+  dm_send             2            -               -            20       80    1.5-4.0s
+  like                6            -               -            30      200    0.5-2.0s
+  search             30            -               -           200     1000    0.0-0.5s
+  lookup             30            -               -           300     2000    0.0-0.5s
+  modify             10            -               -           100      500    0.0-0.5s
+  login               4            -               -            10       20    0.0-0.5s
+  feed_publish        -            -               1             -        4    1.0-3.0s
+  story_publish       -            1               -             -       10    1.0-3.0s
 
 Override any cap via env var, e.g.:
   IG_RATE_LIMIT_DM_SEND_PER_DAY=40
   IG_RATE_LIMIT_LIKE_PER_HOUR=15
+  IG_RATE_LIMIT_FEED_PUBLISH_PER_10_MINUTES=1
+  IG_RATE_LIMIT_STORY_PUBLISH_PER_5_MINUTES=1
+
+Only the windows a category lists are enforced for it, and only those can be
+overridden.
 
 If the state file cannot be written, calls are blocked rather than run
 uncounted: the in-memory mirror only knows what this process spent, so any
@@ -41,6 +48,7 @@ import random
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Tuple
 
@@ -81,6 +89,23 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
     # codes expire in ~30s, so anything stricter would expire the replacement
     # code while the caller waits and make the flow impossible to complete.
     "login":   {"per_minute": 4,  "per_hour": 10,  "per_day": 20,   "jitter": (0.0, 0.5)},
+    # Publishing to the feed is the action most likely to trip a checkpoint, so
+    # it is paced like a person posting by hand, not like a burst of DMs.
+    "feed_publish": {"per_10_minutes": 1, "per_day": 4, "jitter": (1.0, 3.0)},
+    # Stories are lighter-weight posts than the feed, so they get a budget of
+    # their own: a few more a day, still never back to back.
+    "story_publish": {"per_5_minutes": 1, "per_day": 10, "jitter": (1.0, 3.0)},
+}
+
+# Window name -> length in seconds, shortest first so a blocked call reports the
+# window that frees up soonest when several are full. per_day must stay the
+# longest: state older than it is pruned.
+WINDOWS: Dict[str, int] = {
+    "per_minute": 60,
+    "per_5_minutes": 300,
+    "per_10_minutes": 600,
+    "per_hour": 3600,
+    "per_day": 86400,
 }
 
 
@@ -106,12 +131,15 @@ def _memory_fallback_allowed() -> bool:
 
 def _get_limits(category: str) -> Dict[str, Any]:
     d = DEFAULTS[category]
-    return {
-        "per_minute": _env_override(category, "per_minute", d["per_minute"]),
-        "per_hour":   _env_override(category, "per_hour",   d["per_hour"]),
-        "per_day":    _env_override(category, "per_day",    d["per_day"]),
-        "jitter":     d["jitter"],
+    limits: Dict[str, Any] = {
+        window: _env_override(category, window, d[window]) for window in WINDOWS if window in d
     }
+    limits["jitter"] = d["jitter"]
+    return limits
+
+
+def _caps(limits: Dict[str, Any]) -> Dict[str, int]:
+    return {k: v for k, v in limits.items() if k in WINDOWS}
 
 
 @contextmanager
@@ -243,21 +271,22 @@ def _check_budget(
 ) -> Tuple[bool, str, int, Dict[str, int]]:
     """Returns (ok, reason_if_blocked, retry_after_seconds, current_counts)."""
     now = time.time()
-    pruned_day = _prune(state.get(category, []), now, 24 * 3600)
+    pruned_day = _prune(state.get(category, []), now, WINDOWS["per_day"])
     state[category] = pruned_day
 
+    windows = [(name, s) for name, s in WINDOWS.items() if name in limits]
     counts: Dict[str, int] = {}
-    for window_name, window_s in (("per_minute", 60), ("per_hour", 3600), ("per_day", 86400)):
+    for window_name, window_s in windows:
         in_window = _prune(pruned_day, now, window_s)
         counts[window_name] = len(in_window)
 
-    for window_name, window_s in (("per_minute", 60), ("per_hour", 3600), ("per_day", 86400)):
+    for window_name, window_s in windows:
         in_window = _prune(pruned_day, now, window_s)
         limit = limits[window_name]
         if len(in_window) >= limit:
             oldest = min(in_window)
             retry_after = int((oldest + window_s) - now) + 1
-            label = window_name.replace("per_", "")
+            label = window_name.replace("per_", "").replace("_", " ")
             return (
                 False,
                 f"{category} hit {limit}/{label} cap (currently {len(in_window)}). Retry in {_fmt_duration(retry_after)}.",
@@ -316,21 +345,24 @@ def rate_limited(category: str) -> Callable[[Callable[..., Dict[str, Any]]], Cal
                         "the budget then resets on restart."
                     ),
                     "retry_after_seconds": 0,
-                    "limits": {k: limits[k] for k in ("per_minute", "per_hour", "per_day")},
+                    "limits": _caps(limits),
                     "current": current,
                 }
             if not ok:
                 logger.warning("Rate limit blocked %s: %s", func.__name__, reason)
+                retry_at = datetime.fromtimestamp(time.time() + retry_after, timezone.utc)
+                retry_at_iso = retry_at.isoformat(timespec="seconds")
                 return {
                     "success": False,
                     "rate_limited": True,
                     "category": category,
                     "message": (
                         "Rate limit hit to protect this Instagram account from being "
-                        f"flagged for automation: {reason}"
+                        f"flagged for automation: {reason} Next allowed at {retry_at_iso}."
                     ),
                     "retry_after_seconds": retry_after,
-                    "limits": {k: limits[k] for k in ("per_minute", "per_hour", "per_day")},
+                    "retry_at": retry_at_iso,
+                    "limits": _caps(limits),
                     "current": current,
                 }
             # Jitter sleeps outside the lock: a 4-second dm_send pause held
