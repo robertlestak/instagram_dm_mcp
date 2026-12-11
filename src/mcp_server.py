@@ -134,6 +134,21 @@ mcp = FastMCP(
    middleware=[RequireAuth()],
 )
 
+
+def http_transport_options(transport: str) -> Dict[str, Any]:
+    """Options for serving `transport` over HTTP, beyond host/port/path.
+
+    streamable-http runs stateless. In stateful mode the session manager keeps a
+    transport, its streams and a running task per Mcp-Session-Id until the client
+    sends DELETE, and the clients this serves open a new session per call and
+    never do: each one stayed in memory forever (~60 KB traced, more in RSS), which
+    grew the deployed server by ~0.5 GB a day until the node ran out of memory.
+    No tool keeps anything per MCP session — sign-in state is server-wide in AUTH —
+    so every request can be served on its own. sse has no stateless mode.
+    """
+    return {"stateless_http": True} if transport == "streamable-http" else {}
+
+
 UNRECOVERABLE_LOGIN_ERRORS = (TwoFactorRequired, BadPassword, ChallengeRequired)
 
 # Errors that prove a saved session is no longer usable, as opposed to a probe
@@ -2570,6 +2585,7 @@ if __name__ == "__main__":
                 host=args.host,
                 port=args.port,
                 path=MCP_ENDPOINT,
+                **http_transport_options(args.transport),
             )
     except Exception as e:
         logger.error(f"MCP server stopped with an error: {e}")

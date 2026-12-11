@@ -192,6 +192,11 @@ Then point a client at the URL instead of spawning a subprocess:
 Redirect`. Clients that don't follow redirects on POST report that as a connection
 failure, so use the exact path.
 
+streamable-http runs **stateless**: no `Mcp-Session-Id` is issued and nothing is kept
+between requests, so a client may open a new session for every call without the server
+holding on to it. `GET /mcp` (a standalone server-to-client stream) answers `405`, which
+MCP clients treat as "not offered".
+
 ### Authenticating callers
 
 MCP has no caller authentication of its own, and this server holds a live Instagram
