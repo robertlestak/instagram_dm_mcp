@@ -197,6 +197,14 @@ between requests, so a client may open a new session for every call without the 
 holding on to it. `GET /mcp` (a standalone server-to-client stream) answers `405`, which
 MCP clients treat as "not offered".
 
+A streamable-http request body may be up to about **137 MiB**: the largest media the tools
+take (a 100 MB video) as base64, plus 4 MiB for the JSON around it. Anything larger is
+refused with `413`. The limit is per request, so the `photo_base64` items of one
+`post_carousel` call share it. A maximum-size base64 upload needs roughly 550 MiB of memory
+on top of what the server uses at idle, while it is being handled; `video_path` and
+`video_url` don't carry the file through the request. A reverse proxy in front of the server
+has a body limit of its own, which has to allow the same size.
+
 ### Authenticating callers
 
 MCP has no caller authentication of its own, and this server holds a live Instagram

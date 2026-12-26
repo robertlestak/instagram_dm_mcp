@@ -1,7 +1,9 @@
+import fastmcp.server.http as fastmcp_http
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.middleware import Middleware
+from mcp.server.streamable_http_manager import RequestBodyLimitMiddleware
 from instagrapi import Client
 from instagrapi.types import Location
 from instagrapi.exceptions import (
@@ -22,7 +24,6 @@ from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 import argparse
 import base64
-import binascii
 import ipaddress
 import sys
 from typing import Optional, List, Dict, Any, Iterator, Tuple
@@ -147,6 +148,31 @@ def http_transport_options(transport: str) -> Dict[str, Any]:
     so every request can be served on its own. sse has no stateless mode.
     """
     return {"stateless_http": True} if transport == "streamable-http" else {}
+
+
+class MediaSessionManager(fastmcp_http.FastMCPStreamableHTTPSessionManager):
+    """fastmcp's streamable-http session manager, accepting bodies up to MAX_REQUEST_BODY_BYTES.
+
+    The MCP SDK refuses a body over 4 MiB with a 413 before any tool runs, which is
+    a 3 MB file as base64. Its manager takes a max_request_body_size, but fastmcp
+    neither passes one nor has a setting for it, so the limiter is rebuilt here.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if not isinstance(self.asgi_app, RequestBodyLimitMiddleware):
+            raise RuntimeError(
+                "The MCP SDK no longer limits request bodies through asgi_app; "
+                "MediaSessionManager has to raise the limit some other way."
+            )
+        self.max_request_body_size = MAX_REQUEST_BODY_BYTES
+        self.asgi_app = RequestBodyLimitMiddleware(self._handle_request, MAX_REQUEST_BODY_BYTES)
+
+
+# fastmcp looks this name up each time it starts a streamable-http app, which is
+# the only way in for mcp.run() and mcp.http_app() alike. If an upgrade renames
+# it, the class statement above fails at import.
+fastmcp_http.FastMCPStreamableHTTPSessionManager = MediaSessionManager
 
 
 UNRECOVERABLE_LOGIN_ERRORS = (TwoFactorRequired, BadPassword, ChallengeRequired)
@@ -738,6 +764,12 @@ def reply_to_message(thread_id: str, message_id: str, message: str) -> Dict[str,
 # a file it just made is on its own disk, not this container's. A url covers
 # anything already hosted; base64 covers a file that only exists client-side.
 MAX_MEDIA_BYTES = {"photo": 25 * 1024 * 1024, "video": 100 * 1024 * 1024}
+# The largest streamable-http request body accepted: the largest media as base64
+# (4 characters per 3 bytes, padded), plus room for the JSON around it.
+JSON_ENVELOPE_BYTES = 4 * 1024 * 1024
+MAX_REQUEST_BODY_BYTES = (max(MAX_MEDIA_BYTES.values()) + 2) // 3 * 4 + JSON_ENVELOPE_BYTES
+# Characters of base64 decoded at a time; a multiple of 4, so each piece decodes alone.
+BASE64_CHUNK = 1024 * 1024
 MEDIA_EXTENSIONS = {"photo": {".jpg", ".jpeg", ".png", ".webp", ".heic"}, "video": {".mp4"}}
 
 # ISO-BMFF major brands of HEIF stills. MP4 shares the container, so the brand
@@ -790,6 +822,19 @@ def _fetch_media_url(url: str, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _write_base64(data: str, target: Path) -> None:
+    """Decode base64 text into target a piece at a time.
+
+    The HTTP layer already holds a large upload several times over while the tool
+    runs. Decoding it whole would add a copy of the text and one of the file.
+    """
+    if data.find("=", 0, -2) != -1:
+        raise ValueError("Padding before the end of the base64 data.")
+    with target.open("wb") as f:
+        for start in range(0, len(data), BASE64_CHUNK):
+            f.write(base64.b64decode(data[start:start + BASE64_CHUNK], validate=True))
+
+
 @contextmanager
 def _media_file(kind: str, path: str, url: str, data_base64: str) -> Iterator[Path]:
     """Yield a local file for exactly one of path, url or base64 data.
@@ -808,29 +853,28 @@ def _media_file(kind: str, path: str, url: str, data_base64: str) -> Iterator[Pa
         local = Path(path)
         if not local.exists():
             raise ValueError(f"{kind.capitalize()} file not found on the server: {path}")
-        data = None
-    else:
-        limit = MAX_MEDIA_BYTES[kind]
-        if url:
-            data = _fetch_media_url(url, limit)
-        else:
-            try:
-                data = base64.b64decode(data_base64, validate=True)
-            except (binascii.Error, ValueError):
-                raise ValueError(f"{kind}_base64 is not valid base64.")
-            if len(data) > limit:
-                raise ValueError(f"{kind.capitalize()} is larger than {limit // (1024 * 1024)} MB.")
-
-        suffix = _sniff_extension(data)
-        if suffix not in allowed:
-            raise ValueError(
-                f"Unsupported {kind} format; expected one of {', '.join(sorted(allowed))}."
-            )
 
     with tempfile.TemporaryDirectory(prefix="ig-mcp-") as directory:
-        if data is not None:
-            local = Path(directory) / f"upload{suffix}"
-            local.write_bytes(data)
+        if not path:
+            limit = MAX_MEDIA_BYTES[kind]
+            download = Path(directory) / "upload"
+            if url:
+                download.write_bytes(_fetch_media_url(url, limit))
+            else:
+                if len(data_base64) // 4 * 3 - data_base64.count("=", -2) > limit:
+                    raise ValueError(f"{kind.capitalize()} is larger than {limit // (1024 * 1024)} MB.")
+                try:
+                    _write_base64(data_base64, download)
+                except ValueError:
+                    raise ValueError(f"{kind}_base64 is not valid base64.")
+
+            with download.open("rb") as f:
+                suffix = _sniff_extension(f.read(12))
+            if suffix not in allowed:
+                raise ValueError(
+                    f"Unsupported {kind} format; expected one of {', '.join(sorted(allowed))}."
+                )
+            local = download.rename(download.with_suffix(suffix))
         if kind == "photo" and _is_heif(local):
             local = _heif_to_jpeg(local, Path(directory))
         yield local
