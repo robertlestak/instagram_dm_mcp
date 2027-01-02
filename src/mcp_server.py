@@ -6,14 +6,18 @@ from fastmcp.server.middleware import Middleware
 from mcp.server.streamable_http_manager import RequestBodyLimitMiddleware
 from instagrapi import Client
 from instagrapi.types import Location
+from instagrapi.utils.video import read_video_metadata
 from instagrapi.exceptions import (
     AccountSuspended,
     BadPassword,
     ChallengeError,
     ChallengeRequired,
     ClientLoginRequired,
+    ClipConfigureError,
+    ClipNotUpload,
     FeedbackRequired,
     LoginRequired,
+    PhotoNotUpload,
     PleaseWaitFewMinutes,
     RateLimitError,
     SentryBlock,
@@ -836,23 +840,26 @@ def _write_base64(data: str, target: Path) -> None:
 
 
 @contextmanager
-def _media_file(kind: str, path: str, url: str, data_base64: str) -> Iterator[Path]:
+def _media_file(kind: str, path: str, url: str, data_base64: str, name: str = "") -> Iterator[Path]:
     """Yield a local file for exactly one of path, url or base64 data.
+
+    name is what the caller's arguments are called in errors, if not the kind.
 
     url and base64 sources are written to a temporary file named with the
     extension their bytes declare, because instagrapi picks the upload format
     from the suffix. A HEIC/HEIF photo, from any source, is converted to JPEG
     first. Temporary files are removed once the send returns.
     """
+    name = name or kind
     sources = [s for s in (path, url, data_base64) if s]
     if len(sources) != 1:
-        raise ValueError(f"Specify exactly one of {kind}_path, {kind}_url or {kind}_base64.")
+        raise ValueError(f"Specify exactly one of {name}_path, {name}_url or {name}_base64.")
     allowed = MEDIA_EXTENSIONS[kind]
 
     if path:
         local = Path(path)
         if not local.exists():
-            raise ValueError(f"{kind.capitalize()} file not found on the server: {path}")
+            raise ValueError(f"{name.capitalize()} file not found on the server: {path}")
 
     with tempfile.TemporaryDirectory(prefix="ig-mcp-") as directory:
         if not path:
@@ -862,17 +869,17 @@ def _media_file(kind: str, path: str, url: str, data_base64: str) -> Iterator[Pa
                 download.write_bytes(_fetch_media_url(url, limit))
             else:
                 if len(data_base64) // 4 * 3 - data_base64.count("=", -2) > limit:
-                    raise ValueError(f"{kind.capitalize()} is larger than {limit // (1024 * 1024)} MB.")
+                    raise ValueError(f"{name.capitalize()} is larger than {limit // (1024 * 1024)} MB.")
                 try:
                     _write_base64(data_base64, download)
                 except ValueError:
-                    raise ValueError(f"{kind}_base64 is not valid base64.")
+                    raise ValueError(f"{name}_base64 is not valid base64.")
 
             with download.open("rb") as f:
                 suffix = _sniff_extension(f.read(12))
             if suffix not in allowed:
                 raise ValueError(
-                    f"Unsupported {kind} format; expected one of {', '.join(sorted(allowed))}."
+                    f"Unsupported {name} format; expected one of {', '.join(sorted(allowed))}."
                 )
             local = download.rename(download.with_suffix(suffix))
         if kind == "photo" and _is_heif(local):
@@ -1125,8 +1132,9 @@ def _resolve_location(location: Optional[Dict[str, Any]]) -> Optional[Location]:
     return client.location_complete(best)
 
 
-# Instagram's media_type for what photo_upload and album_upload publish.
+# Instagram's media_type for what photo_upload, clip_upload and album_upload publish.
 MEDIA_TYPE_PHOTO = 1
+MEDIA_TYPE_VIDEO = 2
 MEDIA_TYPE_ALBUM = 8
 # taken_at is Instagram's clock, the call start is ours; allow them to disagree.
 PUBLISHED_CLOCK_SKEW_SECONDS = 120
@@ -1139,18 +1147,24 @@ def _published_anyway(started: float, media_type: int, caption: str):
     those failing (a 404 from qe/expose, for one) raises although the post is
     live. Retrying would publish it twice, so look for it instead.
     """
-    try:
-        medias = client.user_medias(client.user_id, 3)
-    except Exception:  # noqa: BLE001
-        logger.warning("Could not check recent media after a failed upload", exc_info=True)
-        return None
-    for media in medias:
-        if (
-            media.media_type == media_type
-            and media.taken_at.timestamp() >= started - PUBLISHED_CLOCK_SKEW_SECONDS
-            and (media.caption_text or "").strip() == caption.strip()
-        ):
-            return media
+    listings = [(client.user_medias, 3)]
+    if media_type == MEDIA_TYPE_VIDEO:
+        # A Reel kept out of the feed may only be listed among the Reels. Pinned
+        # ones come first there, so look further than the newest three.
+        listings = [(client.user_clips, 12), (client.user_medias, 12)]
+    for listing, amount in listings:
+        try:
+            medias = listing(client.user_id, amount)
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not check recent media after a failed upload", exc_info=True)
+            continue
+        for media in medias:
+            if (
+                media.media_type == media_type
+                and media.taken_at.timestamp() >= started - PUBLISHED_CLOCK_SKEW_SECONDS
+                and (media.caption_text or "").strip() == caption.strip()
+            ):
+                return media
     return None
 
 
@@ -1204,8 +1218,8 @@ def post_photo(
     uploaded. The reply's location is the place actually tagged.
 
     Feed publishing is paced to protect the account: at most 1 post per 10 minutes
-    and 4 per 24 hours across post_photo and post_carousel. A call over the limit
-    returns success false with retry_at, the time the next post is allowed.
+    and 4 per 24 hours across post_photo, post_carousel and post_reel. A call over the
+    limit returns success false with retry_at, the time the next post is allowed.
 
     Args:
         caption: The post's caption.
@@ -1249,8 +1263,8 @@ def post_carousel(
     location tags the post with a place, as in post_photo: {"pk": ...} or
     {"name": ..., "lat": ..., "lng": ...}, refused before upload if nothing matches.
 
-    Shares post_photo's pacing: at most 1 post per 10 minutes and 4 per 24 hours.
-    A call over the limit returns success false with retry_at.
+    Shares its pacing with post_photo and post_reel: at most 1 post per 10 minutes and
+    4 per 24 hours. A call over the limit returns success false with retry_at.
 
     Args:
         caption: The post's caption.
@@ -1311,7 +1325,7 @@ def search_locations(
     lng: Optional[float] = None,
     count: int = 5,
 ) -> Dict[str, Any]:
-    """Search Instagram's places, to pick the exact location to tag in post_photo or post_carousel.
+    """Search Instagram's places, to pick the exact location to tag in post_photo, post_carousel or post_reel.
 
     Pass a candidate's pk as location {"pk": ...} to tag exactly that place. This is a
     read-only search and does not count against the feed publishing limit.
@@ -1406,6 +1420,24 @@ def _video_info(source: Path) -> Dict[str, Any]:
     return meta
 
 
+def _encode_mp4(source: Path, video_filter: str, target: Path) -> Path:
+    """Re-encode a video as H.264/AAC through a filter; ffmpeg applies any rotation flag first."""
+    _ffmpeg(
+        "-i", str(source), "-vf", video_filter,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-movflags", "+faststart", str(target),
+    )
+    return target
+
+
+def _middle_frame(source: Path, duration: float, target: Path) -> Path:
+    _ffmpeg("-ss", f"{duration / 2:.3f}", "-i", str(source), "-frames:v", "1", "-q:v", "2", str(target))
+    # ffmpeg succeeds without writing anything when there is no frame at that point.
+    if not target.exists():
+        raise ValueError("Could not read the video: no picture at its middle.")
+    return target
+
+
 def _story_video(source: Path, directory: Path) -> Tuple[Path, Path, Optional[Tuple[int, int]]]:
     """Check a video fits a story; return it, a thumbnail and its size if it had to be padded.
 
@@ -1425,15 +1457,8 @@ def _story_video(source: Path, directory: Path) -> Tuple[Path, Path, Optional[Tu
     width, height = meta["size"]
     padded = None if _is_story_ratio(width, height) else (width, height)
     if padded or tuple(meta["size"]) != tuple(meta["source_size"]):
-        rendered = directory / "story.mp4"
-        _ffmpeg(
-            "-i", str(source), "-vf", STORY_PAD_FILTER,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-movflags", "+faststart", str(rendered),
-        )
-        source = rendered
-    thumbnail = directory / "story-thumbnail.jpg"
-    _ffmpeg("-ss", f"{duration / 2:.3f}", "-i", str(source), "-frames:v", "1", "-q:v", "2", str(thumbnail))
+        source = _encode_mp4(source, STORY_PAD_FILTER, directory / "story.mp4")
+    thumbnail = _middle_frame(source, duration, directory / "story-thumbnail.jpg")
     return source, thumbnail, padded
 
 
@@ -1532,6 +1557,244 @@ def post_story(
         if caption:
             result["message"] += " The caption was not shown: stories have no caption."
     return result
+
+
+# What Meta documents for publishing Reels: 3 seconds to 15 minutes.
+# https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media
+REEL_MIN_SECONDS = 3
+REEL_MAX_SECONDS = 15 * 60
+# H.264 in yuv420p needs even dimensions.
+REEL_UPRIGHT_FILTER = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+# How far the length in an MP4's header may be from its real one, in seconds.
+REEL_LENGTH_TOLERANCE = 0.5
+# The ISO-BMFF major brand of QuickTime. _sniff_extension calls it MP4, which DMs
+# and stories rely on.
+QUICKTIME_BRAND = b"qt  "
+
+
+def _check_reel_length(duration: float) -> None:
+    if not REEL_MIN_SECONDS <= duration <= REEL_MAX_SECONDS:
+        raise ValueError(
+            f"The video is {duration:.1f} seconds long; Reels must be between {REEL_MIN_SECONDS} "
+            f"and {REEL_MAX_SECONDS} seconds (15 minutes)."
+        )
+
+
+def _reel_video(source: Path, directory: Path) -> Tuple[Path, float]:
+    """Check a video fits Reels; return it, upright, and its duration.
+
+    Phones store a portrait clip sideways with a rotation flag. instagrapi reports
+    the stored size to Instagram, so such a clip is re-encoded upright. It also
+    reports the length in the file's header, which in a fragmented MP4 is 0 or only
+    the first fragment's, so such a file is rewritten as a regular one.
+    """
+    with source.open("rb") as f:
+        header = f.read(12)
+    if header[4:8] == b"ftyp" and header[8:12] == QUICKTIME_BRAND:
+        raise ValueError("The video is a QuickTime file (MOV), not an MP4; Reels take MP4 video only.")
+    if source.suffix.lower() not in MEDIA_EXTENSIONS["video"] or _sniff_extension(header) != ".mp4":
+        raise ValueError(f"{source.name} is not an MP4; Reels take MP4 video only.")
+    meta = _video_info(source)
+    _check_reel_length(meta["duration"])
+    if tuple(meta["size"]) != tuple(meta["source_size"]):
+        source = _encode_mp4(source, REEL_UPRIGHT_FILTER, directory / "reel.mp4")
+    try:
+        # clip_upload measures the file with this; find out now if it can't.
+        duration = read_video_metadata(source).duration
+        if abs(duration - meta["duration"]) > REEL_LENGTH_TOLERANCE:
+            regular = directory / "reel-regular.mp4"
+            _ffmpeg("-i", str(source), "-c", "copy", "-movflags", "+faststart", str(regular))
+            source, duration = regular, read_video_metadata(regular).duration
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"Could not read the video; it must be a standard MP4. ({e})") from e
+    # Rounded as ffmpeg rounds the length checked above.
+    _check_reel_length(round(duration, 2))
+    return source, duration
+
+
+def _reel_cover(source: Path, target: Path) -> Path:
+    """Return a cover image as an upright JPEG, at target if re-encoded."""
+    try:
+        with Image.open(source) as image:
+            # Decode it all now: a damaged image would otherwise only fail after
+            # the video has been uploaded.
+            image.load()
+            upright, rotated = _upright(image)
+            if _is_upright_jpeg(source, image, rotated):
+                return source
+            upright.convert("RGB").save(target, "JPEG", quality=95)
+            return target
+    except OSError as e:
+        raise ValueError(f"Could not read the cover image: {e}") from e
+
+
+def _reel_published(media, location: Optional[Location]) -> Dict[str, Any]:
+    return {
+        **_published(media, location),
+        "message": "Published as a Reel.",
+        "pk": str(media.pk),
+        "url": f"https://www.instagram.com/reel/{media.code}/",
+    }
+
+
+def _request_url(e: Exception) -> str:
+    """The url of the request an error came from, or "" if the error does not say."""
+    for source in (getattr(e, "response", None), getattr(e, "request", None)):
+        # Not a truth test: a Response with an error status is falsy.
+        if source is not None and getattr(source, "url", None):
+            return str(source.url)
+    return ""
+
+
+def _reel_upload_refusal(e: Exception) -> Optional[Exception]:
+    """The error to report if the video or cover upload failed, else None.
+
+    Nothing is public until the configure request that follows those uploads, so
+    these are certain failures. instagrapi raises them as ClipNotUpload, or
+    PhotoNotUpload for the cover; the ones about the account are named, so that
+    _instagram_error recognises them.
+    """
+    if isinstance(e, ClipNotUpload) and not isinstance(e, ClipConfigureError):
+        body, status = getattr(e, "error_response", None), getattr(e, "status_code", None)
+    elif isinstance(e, PhotoNotUpload) and e.response is not None:
+        # Unlike ClipNotUpload, it carries only the response itself.
+        status = e.response.status_code
+        try:
+            body = e.response.json()
+        except ValueError:
+            body = None
+    else:
+        url = _request_url(e)
+        return e if "/rupload_" in url or "/upload_settings/" in url else None
+    message = str(body.get("message", "")) if isinstance(body, dict) else ""
+    if message == "login_required":
+        return LoginRequired(message)
+    if message == "challenge_required":
+        return ChallengeRequired(message)
+    if message == "feedback_required":
+        return FeedbackRequired(message)
+    if status == 429 or "wait a few minutes" in message:
+        return PleaseWaitFewMinutes(message or f"HTTP {status}")
+    return e
+
+
+def _reel_configure_refused(e: Exception) -> bool:
+    """Whether Instagram answered the publishing request itself with a refusal."""
+    status = getattr(getattr(e, "response", None), "status_code", None) or 0
+    return "/configure_to_clips/" in _request_url(e) and 400 <= status < 500 and status != 408
+
+
+# Reels spend the same budget as photos and carousels.
+@rate_limited("feed_publish")
+def _publish_reel(
+    path: Path, caption: str, thumbnail: Path, share_to_feed: bool, location: Optional[Location]
+) -> Dict[str, Any]:
+    started = time.time()
+    try:
+        media = client.clip_upload(
+            path, caption, thumbnail=thumbnail, location=location, show_preview_in_feed=share_to_feed
+        )
+        return _reel_published(media, location)
+    except Exception as e:  # noqa: BLE001
+        refusal = _reel_upload_refusal(e)
+        if refusal is not None:
+            return _instagram_error(refusal)
+        media = _published_anyway(started, MEDIA_TYPE_VIDEO, caption)
+        if media is not None:
+            logger.warning("Upload raised after publishing %s: %s", media.code, e)
+            result = _reel_published(media, location)
+            result["warning"] = f"Published, but Instagram returned an error afterwards: {e}"
+            return result
+        result = _instagram_error(e)
+        if _reel_configure_refused(e):
+            return result
+        # A new Reel can take a while to be listed, so not finding it proves nothing.
+        logger.warning("Could not tell whether a Reel was published", exc_info=True)
+        return {
+            **result,
+            "unconfirmed": True,
+            "message": (
+                f"Could not confirm whether the Reel was published ({type(e).__name__}: {e}). It may "
+                "be live, so do not post it again until someone has checked the account's Reels in "
+                "Instagram; posting again could publish it twice."
+            ),
+        }
+
+
+@mcp.tool()
+def post_reel(
+    caption: str = "",
+    video_path: str = "",
+    video_url: str = "",
+    video_base64: str = "",
+    location: Optional[Dict[str, Any]] = None,
+    thumbnail_path: str = "",
+    thumbnail_url: str = "",
+    thumbnail_base64: str = "",
+    share_to_feed: bool = True,
+) -> Dict[str, Any]:
+    """Publish an MP4 video as a Reel on this account.
+
+    Give the video as exactly one of video_path, video_url or video_base64, with the
+    same rules as send_video_message: MP4 up to 100 MB. It must be between 3 seconds
+    and 15 minutes long; Instagram does not recommend Reels over 3 minutes to people
+    who do not follow the account. 9:16 fills the screen; other shapes are published
+    as they are, not cropped or padded.
+
+    The cover is optional: at most one of thumbnail_path, thumbnail_url or
+    thumbnail_base64, a JPG, PNG, WebP or HEIC up to 25 MB, ideally 9:16. Without one,
+    the video's middle frame is used.
+
+    location tags the Reel with a place, as in post_photo: {"pk": ...} or
+    {"name": ..., "lat": ..., "lng": ...}, refused before upload if nothing matches.
+
+    Shares its pacing with post_photo and post_carousel: at most 1 post per 10 minutes
+    and 4 per 24 hours. A call over the limit returns success false with retry_at.
+
+    Instagram processes the video before publishing it, so the call can take a minute
+    or more. If the reply has unconfirmed true, the Reel may be live although success
+    is false: do not post it again before checking the account.
+
+    Args:
+        caption: The Reel's caption.
+        video_path: Path to the MP4 on the server.
+        video_url: http(s) url the server downloads the MP4 from.
+        video_base64: The MP4's bytes, base64-encoded.
+        location: Optional place to tag, {"pk": ...} or {"name": ..., "lat": ..., "lng": ...}.
+        thumbnail_path: Path to the cover image on the server.
+        thumbnail_url: http(s) url the server downloads the cover image from.
+        thumbnail_base64: The cover image's bytes, base64-encoded.
+        share_to_feed: Also show the Reel in the feed and profile grid (default true).
+    Returns:
+        A dictionary with success, media_id, pk, code and url
+        (https://www.instagram.com/reel/<code>/), location ({pk, name, lat, lng}) when one
+        was tagged, warning when Instagram raised an error after the Reel went up, and
+        unconfirmed when it could not be told whether the Reel went up.
+    """
+    covers = (thumbnail_path, thumbnail_url, thumbnail_base64)
+    if sum(map(bool, covers)) > 1:
+        return {
+            "success": False,
+            "message": "Specify at most one of thumbnail_path, thumbnail_url or thumbnail_base64.",
+        }
+    try:
+        # As in post_story, keep progress output off stdout, the stdio transport's channel.
+        with ExitStack() as stack:
+            stack.enter_context(redirect_stdout(sys.stderr))
+            local = stack.enter_context(_media_file("video", video_path, video_url, video_base64))
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ig-mcp-")))
+            video, duration = _reel_video(local, directory)
+            if any(covers):
+                cover = stack.enter_context(_media_file("photo", *covers, name="thumbnail"))
+                thumbnail = _reel_cover(cover, directory / "reel-cover.jpg")
+            else:
+                thumbnail = _middle_frame(video, duration, directory / "reel-cover.jpg")
+            place = _resolve_location(location)
+            return _publish_reel(video, caption, thumbnail, share_to_feed, place)
+    except NoLocationMatch as e:
+        return {"success": False, "message": str(e), "candidates": e.candidates}
+    except Exception as e:  # noqa: BLE001
+        return _instagram_error(e)
 
 
 @mcp.tool()

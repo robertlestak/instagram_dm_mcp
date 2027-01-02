@@ -39,5 +39,8 @@ def client(monkeypatch):
     story = MagicMock(id="3200000000000000002_42", code="DStOrYcOdE1")
     fake.photo_upload_to_story.return_value = story
     fake.video_upload_to_story.return_value = story
+    fake.clip_upload.return_value = MagicMock(
+        id="3400000000000000004_42", pk="3400000000000000004", code="DReElCoDe01"
+    )
     monkeypatch.setattr(mcp_server, "client", fake)
     return fake

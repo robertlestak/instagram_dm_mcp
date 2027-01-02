@@ -391,7 +391,8 @@ Below is a list of all available tools and what they do:
 | `post_photo`                | Publish one photo to your own feed: `caption` plus one of `photo_path`, `photo_url` or `photo_base64`, and an optional `location`. Returns `media_id`, `code`, `url` and the `location` tagged. |
 | `post_carousel`             | Publish 2 to 10 photos as one carousel, in order: `caption` plus `items`, each `{photo_path \| photo_url \| photo_base64}`, and an optional `location`. Returns `media_id`, `code`, `url` and the `location` tagged. |
 | `post_story`                | Publish one photo or MP4 (60 s max) to your story: one of `photo_path`, `photo_url`, `photo_base64`, `video_path`, `video_url` or `video_base64`. `caption` is accepted but not shown. Non-9:16 media is padded onto a 1080x1920 canvas. Returns `media_id`, `code` and `padded`. Limited to 1 per 5 minutes and 10 per 24 hours. |
-| `search_locations`          | Search Instagram places to tag in a feed post: `query`, optional `lat`/`lng` and `count` (default 5). Returns each candidate's `pk`, `name`, `address`, `city`, `lat` and `lng`. Read-only; not counted against feed publishing. |
+| `post_reel`                 | Publish one MP4 (3 seconds to 15 minutes) as a Reel: `caption` plus one of `video_path`, `video_url` or `video_base64`, and an optional `location`, cover image (`thumbnail_path`, `thumbnail_url` or `thumbnail_base64`) and `share_to_feed` (default true). Returns `media_id`, `pk`, `code`, `url` and the `location` tagged. Shares the feed limit of 1 per 10 minutes and 4 per 24 hours. |
+| `search_locations`          | Search Instagram places to tag in a feed post or Reel: `query`, optional `lat`/`lng` and `count` (default 5). Returns each candidate's `pk`, `name`, `address`, `city`, `lat` and `lng`. Read-only; not counted against feed publishing. |
 | `list_chats`                | Get Instagram Direct Message threads (chats) from your account, with optional filters/limits.  |
 | `list_messages`             | Get messages from a specific Instagram Direct Message thread by thread ID. Now exposes `item_type` and shared post/reel info for each message. Use this to determine which download tool to use. |
 | `download_media_from_message` | Download a direct-uploaded photo or video from a DM message (not for shared posts/reels/clips). |
@@ -421,13 +422,24 @@ Below is a list of all available tools and what they do:
 **Feed publishing.** `post_photo` and `post_carousel` take the same photo sources and 25 MB limit as
 `send_photo_message`. JPG, PNG, WebP and HEIC/HEIF are accepted and uploaded as JPEG (HEIC is
 converted for the DM photo tools too). Each photo's aspect ratio must be between 4:5 and 1.91:1;
-anything outside is refused with its actual ratio, never cropped. Both tools share a `feed_publish`
-rate limit, separate from DMs: at most **1 post per 10 minutes and 4 per 24 hours**, overridable with
+anything outside is refused with its actual ratio, never cropped. Both tools and `post_reel` share one
+`feed_publish` rate limit, separate from DMs: at most **1 post per 10 minutes and 4 per 24 hours**, overridable with
 `IG_RATE_LIMIT_FEED_PUBLISH_PER_10_MINUTES` and `IG_RATE_LIMIT_FEED_PUBLISH_PER_DAY`. A call over the
 limit returns `success: false` with `retry_at`, the time the next post is allowed. Input errors are
 reported before a slot is spent.
 
-**Locations.** `post_photo` and `post_carousel` take an optional `location`: `{"pk": "..."}`, a pk
+**Reels.** `post_reel` takes an MP4 of up to 100 MB from the same sources as `send_video_message`. It must
+be between **3 seconds and 15 minutes** long, the limits Meta
+[documents for publishing Reels](https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media);
+Instagram doesn't recommend Reels over 3 minutes to people who don't follow you. 9:16 fills the screen;
+other shapes are published as they are. A phone clip stored sideways with a rotation flag is re-encoded
+upright first, and a fragmented MP4 is rewritten as a regular one without re-encoding. QuickTime (`.mov`)
+is refused even when it is named `.mp4`. The cover is a JPG, PNG, WebP or HEIC of up to 25 MB, ideally
+9:16, or the video's middle frame if none is given. `share_to_feed: false` keeps the Reel out of the feed
+and profile grid. Instagram processes the video before publishing it, so a call can take a minute or
+more.
+
+**Locations.** `post_photo`, `post_carousel` and `post_reel` take an optional `location`: `{"pk": "..."}`, a pk
 from `search_locations` used as is, or `{"name": "Grace Bay"}`, optionally with `"lat"` and `"lng"`
 to search near a point. A name takes the exact (case-insensitive) match, else the top result, and
 the reply's `location` (`pk`, `name`, `lat`, `lng`) shows what was tagged. A name that matches
@@ -438,7 +450,10 @@ nothing returns `success: false` before anything is uploaded, so a post never go
 those failing used to report a failure for a post that was live. When an upload raises, the server
 checks the account's three newest posts for one taken since the call started, of the same kind and
 with the same caption. If there is one, the reply is the normal success plus a `warning` with the
-error; if not, it is the failure. The upload is never retried.
+error; if not, it is the failure. The upload is never retried. `post_reel` checks the same way, but
+in the twelve newest of the account's Reels and posts. If the Reel isn't there and Instagram didn't clearly refuse it, the reply has
+`success: false` and `unconfirmed: true`: it may be live but not listed yet, so look at the account before
+posting it again.
 
 **Stories.** `post_story` takes the same photo sources and formats as `post_photo`, or an MP4 of up
 to 100 MB and **60 seconds**; a longer video is refused with its length before anything is uploaded.
